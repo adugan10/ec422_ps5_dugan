@@ -1,0 +1,374 @@
+---
+title: "Problem Set 5"
+author: "Aidan Dugan"
+date: today
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+**GitHub repo:** <https://github.com/adugan10/ec422_ps5_dugan>
+
+```{r}
+#| label: setup
+#| include: false
+library(tidyverse)
+library(fpp3)
+library(glmnet)
+library(ranger)
+library(xgboost)
+library(fredr)
+library(pROC)
+fmt <- function(x, digits = 4) formatC(x, digits = digits, format = "f")
+model_name <- function(x) recode(x, srw = "Seasonal random walk", linear = "Linear regression", quadratic = "Quadratic regression", forest = "Random forest", boosting = "Boosting", quadratic_templag = "Quadratic with lagged temperature", boosting_templag = "Boosting with lagged temperature", bench = "Benchmark", logit_term = "Term-spread logit", logit_unemp = "Unemployment-change logit", logit_both = "Two-predictor logit", .default = x)
+```
+
+## Penalized Regression
+
+### 2.1. The data
+
+```{r}
+fm <- read_csv("data/fredmd_transformed.csv", show_col_types = FALSE)
+fm_u <- fm |> mutate(y_next = lead(UNRATE)) |> filter(!is.na(y_next))
+X <- fm_u |> select(-date, -y_next) |> as.matrix()
+y <- fm_u$y_next
+train <- fm_u$date < as.Date("1979-12-01")
+val <- fm_u$date >= as.Date("1979-12-01") & fm_u$date < as.Date("1989-12-01")
+y_train <- y[train]
+y_val <- y[val]
+tibble(Sample = c("Training", "Validation"), N = c(sum(train), sum(val)),
+       Mean = c(mean(y_train), mean(y_val))) |> knitr::kable(digits = 5)
+```
+
+Both means are pretty close to zero. Unemployment went up slightly over the training sample and down slightly over the validation sample. These are changes in unemployment, not the unemployment rate itself.
+
+### 2.2. Validation
+
+```{r}
+u <- readRDS("results/part2_unrate.rds")
+validation <- u$validation
+ggplot(validation, aes(lambda, rmse, color = method)) +
+  geom_line() + scale_x_log10() +
+  labs(title = "Validation RMSE, 1980–1989", x = "Lambda (log scale)", y = "RMSE", color = NULL) +
+  theme_minimal()
+validation |> group_by(method) |> slice_min(rmse, n = 1, with_ties = FALSE) |>
+  knitr::kable(digits = 5)
+```
+
+The chosen lambda is `r fmt(u$lam_lasso, 6)` for lasso and `r fmt(u$lam_ridge, 6)` for ridge. If lambda is too large, the model underfits because the coefficients get shrunk too much. If it’s too small, the model can overfit the training data. Either way, validation RMSE goes up.
+
+### 2.3. Selected predictors
+
+```{r}
+#| echo: false
+appendix <- tribble(
+  ~series, ~description, ~tcode,
+  "RPI", "Real Personal Income", 5L,
+  "W875RX1", "Real personal income ex transfer receipts", 5L,
+  "DPCERA3M086SBEA", "Real personal consumption expenditures", 5L,
+  "CMRMTSPLx", "Real Manu. and Trade Industries Sales", 5L,
+  "RETAILx", "Retail and Food Services Sales", 5L,
+  "INDPRO", "IP Index", 5L,
+  "IPFPNSS", "IP: Final Products and Nonindustrial Supplies", 5L,
+  "IPFINAL", "IP: Final Products (Market Group)", 5L,
+  "IPCONGD", "IP: Consumer Goods", 5L,
+  "IPDCONGD", "IP: Durable Consumer Goods", 5L,
+  "IPNCONGD", "IP: Nondurable Consumer Goods", 5L,
+  "IPBUSEQ", "IP: Business Equipment", 5L,
+  "IPMAT", "IP: Materials", 5L,
+  "IPDMAT", "IP: Durable Materials", 5L,
+  "IPNMAT", "IP: Nondurable Materials", 5L,
+  "IPMANSICS", "IP: Manufacturing (SIC)", 5L,
+  "IPB51222S", "IP: Residential Utilities", 5L,
+  "IPFUELS", "IP: Fuels", 5L,
+  "CUMFNS", "Capacity Utilization: Manufacturing", 2L,
+  "HWI", "Help-Wanted Index for United States", 2L,
+  "HWIURATIO", "Ratio of Help Wanted/No. Unemployed", 2L,
+  "CLF16OV", "Civilian Labor Force", 5L,
+  "CE16OV", "Civilian Employment", 5L,
+  "UNRATE", "Civilian Unemployment Rate", 2L,
+  "UEMPMEAN", "Average Duration of Unemployment (Weeks)", 2L,
+  "UEMPLT5", "Civilians Unemployed - Less Than 5 Weeks", 5L,
+  "UEMP5TO14", "Civilians Unemployed for 5-14 Weeks", 5L,
+  "UEMP15OV", "Civilians Unemployed - 15 Weeks & Over", 5L,
+  "UEMP15T26", "Civilians Unemployed for 15-26 Weeks", 5L,
+  "UEMP27OV", "Civilians Unemployed for 27 Weeks and Over", 5L,
+  "CLAIMSx", "Initial Claims", 5L,
+  "PAYEMS", "All Employees: Total nonfarm", 5L,
+  "USGOOD", "All Employees: Goods-Producing Industries", 5L,
+  "CES1021000001", "All Employees: Mining and Logging: Mining", 5L,
+  "USCONS", "All Employees: Construction", 5L,
+  "MANEMP", "All Employees: Manufacturing", 5L,
+  "DMANEMP", "All Employees: Durable goods", 5L,
+  "NDMANEMP", "All Employees: Nondurable goods", 5L,
+  "SRVPRD", "All Employees: Service-Providing Industries", 5L,
+  "USTPU", "All Employees: Trade, Transportation & Utilities", 5L,
+  "USWTRADE", "All Employees: Wholesale Trade", 5L,
+  "USTRADE", "All Employees: Retail Trade", 5L,
+  "USFIRE", "All Employees: Financial Activities", 5L,
+  "USGOVT", "All Employees: Government", 5L,
+  "CES0600000007", "Avg Weekly Hours : Goods-Producing", 1L,
+  "AWOTMAN", "Avg Weekly Overtime Hours : Manufacturing", 2L,
+  "AWHMAN", "Avg Weekly Hours : Manufacturing", 1L,
+  "HOUST", "Housing Starts: Total New Privately Owned", 4L,
+  "HOUSTNE", "Housing Starts, Northeast", 4L,
+  "HOUSTMW", "Housing Starts, Midwest", 4L,
+  "HOUSTS", "Housing Starts, South", 4L,
+  "HOUSTW", "Housing Starts, West", 4L,
+  "PERMIT", "New Private Housing Permits (SAAR)", 4L,
+  "PERMITNE", "New Private Housing Permits, Northeast (SAAR)", 4L,
+  "PERMITMW", "New Private Housing Permits, Midwest (SAAR)", 4L,
+  "PERMITS", "New Private Housing Permits, South (SAAR)", 4L,
+  "PERMITW", "New Private Housing Permits, West (SAAR)", 4L,
+  "AMDMNOx", "New Orders for Durable Goods", 5L,
+  "AMDMUOx", "Unfilled Orders for Durable Goods", 5L,
+  "BUSINVx", "Total Business Inventories", 5L,
+  "ISRATIOx", "Total Business: Inventories to Sales Ratio", 2L,
+  "M1SL", "M1 Money Stock", 6L,
+  "M2SL", "M2 Money Stock", 6L,
+  "M2REAL", "Real M2 Money Stock", 5L,
+  "BOGMBASE", "Monetary Base", 6L,
+  "TOTRESNS", "Total Reserves of Depository Institutions", 6L,
+  "NONBORRES", "Reserves Of Depository Institutions", 7L,
+  "BUSLOANS", "Commercial and Industrial Loans", 6L,
+  "REALLN", "Real Estate Loans at All Commercial Banks", 6L,
+  "NONREVSL", "Total Nonrevolving Credit", 6L,
+  "CONSPI", "Nonrevolving consumer credit to Personal Income", 2L,
+  "S&P 500", "S&P’s Common Stock Price Index: Composite", 5L,
+  "S&P div yield", "S&P’s Composite Common Stock: Dividend Yield", 2L,
+  "S&P PE ratio", "S&P’s Composite Common Stock: Price-Earnings Ratio", 5L,
+  "FEDFUNDS", "Effective Federal Funds Rate", 2L,
+  "CP3Mx", "3-Month AA Financial Commercial Paper Rate", 2L,
+  "TB3MS", "3-Month Treasury Bill:", 2L,
+  "TB6MS", "6-Month Treasury Bill:", 2L,
+  "GS1", "1-Year Treasury Rate", 2L,
+  "GS5", "5-Year Treasury Rate", 2L,
+  "GS10", "10-Year Treasury Rate", 2L,
+  "AAA", "Moody’s Seasoned Aaa Corporate Bond Yield", 2L,
+  "BAA", "Moody’s Seasoned Baa Corporate Bond Yield", 2L,
+  "COMPAPFFx", "3-Month Commercial Paper Minus FEDFUNDS", 1L,
+  "TB3SMFFM", "3-Month Treasury C Minus FEDFUNDS", 1L,
+  "TB6SMFFM", "6-Month Treasury C Minus FEDFUNDS", 1L,
+  "T1YFFM", "1-Year Treasury C Minus FEDFUNDS", 1L,
+  "T5YFFM", "5-Year Treasury C Minus FEDFUNDS", 1L,
+  "T10YFFM", "10-Year Treasury C Minus FEDFUNDS", 1L,
+  "AAAFFM", "Moody’s Aaa Corporate Bond Minus FEDFUNDS", 1L,
+  "BAAFFM", "Moody’s Baa Corporate Bond Minus FEDFUNDS", 1L,
+  "EXSZUSx", "Switzerland / U.S. Foreign Exchange Rate", 5L,
+  "EXJPUSx", "Japan / U.S. Foreign Exchange Rate", 5L,
+  "EXUSUKx", "U.S. / U.K. Foreign Exchange Rate", 5L,
+  "EXCAUSx", "Canada / U.S. Foreign Exchange Rate", 5L,
+  "WPSFD49207", "PPI: Finished Goods", 6L,
+  "WPSFD49502", "PPI: Finished Consumer Goods", 6L,
+  "WPSID61", "PPI: Intermediate Materials", 6L,
+  "WPSID62", "PPI: Crude Materials", 6L,
+  "OILPRICEx", "Crude Oil, spliced WTI and Cushing", 6L,
+  "PPICMM", "PPI: Metals and metal products:", 6L,
+  "CPIAUCSL", "CPI : All Items", 6L,
+  "CPIAPPSL", "CPI : Apparel", 6L,
+  "CPITRNSL", "CPI : Transportation", 6L,
+  "CPIMEDSL", "CPI : Medical Care", 6L,
+  "CUSR0000SAC", "CPI : Commodities", 6L,
+  "CUSR0000SAD", "CPI : Durables", 6L,
+  "CUSR0000SAS", "CPI : Services", 6L,
+  "CPIULFSL", "CPI : All Items Less Food", 6L,
+  "CUSR0000SA0L2", "CPI : All items less shelter", 6L,
+  "CUSR0000SA0L5", "CPI : All items less medical care", 6L,
+  "PCEPI", "Personal Cons. Expend.: Chain Index", 6L,
+  "DDURRG3M086SBEA", "Personal Cons. Exp: Durable goods", 6L,
+  "DNDGRG3M086SBEA", "Personal Cons. Exp: Nondurable goods", 6L,
+  "DSERRG3M086SBEA", "Personal Cons. Exp: Services", 6L,
+  "CES0600000008", "Avg Hourly Earnings : Goods-Producing", 6L,
+  "CES2000000008", "Avg Hourly Earnings : Construction", 6L,
+  "CES3000000008", "Avg Hourly Earnings : Manufacturing", 6L,
+  "DTCOLNVHFNM", "Consumer Motor Vehicle Loans Outstanding", 6L,
+  "DTCTHFNM", "Total Consumer Loans and Leases Outstanding", 6L,
+  "INVEST", "Securities in Bank Credit at All Commercial Banks", 6L
+)
+appendix <- appendix |> mutate(series = if_else(series == "IPB51222s", "IPB51222S", series),
+ transformation = recode(as.character(tcode), `1` = "Level", `2` = "First difference", `3` = "Second difference", `4` = "Log level", `5` = "First difference of log", `6` = "Second difference of log", `7` = "Change in growth rate"))
+```
+
+```{r}
+kept <- u$kept
+top5 <- kept |> slice_head(n = 5) |> left_join(appendix, by = "series")
+top5 |> select(series, description, tcode, transformation, beta) |> knitr::kable(digits = 5)
+```
+
+Lasso picks `r nrow(kept)` of the 121 predictors. Negative coefficients on employment and production growth make sense: stronger economic activity generally means lower unemployment. More housing starts can also boost labor demand. The positive coefficient on accelerating services prices is less straightforward but could reflect inflationary pressure and tighter monetary policy. These are predictive relationships, not necessarily causal effects. `r if ("UNRATE" %in% top5$series) "UNRATE is among the five largest coefficients." else if ("UNRATE" %in% kept$series) "UNRATE is selected, but it is not among the five largest coefficients." else "UNRATE is not selected."`
+
+### 2.4. The horse race
+
+```{r}
+unrate_results <- u$unrate_results
+unrate_results |> arrange(RMSE) |> knitr::kable(digits = 5)
+u$dm_unrate
+```
+
+**2.4a.** Each model makes `r u$n_forecasts` forecasts, from January 1990 through December 2019. Lasso does best, cutting RMSE by `r fmt(u$rmse_reduction, 2)`% compared with the AR(1).
+
+**2.4b.** The p-value is `r fmt(u$dm_unrate$p.value, 7)`, below 0.05, so we reject the idea that the two models forecast equally well. Lasso is more accurate than the AR(1).
+
+```{r}
+ggplot(u$kept_over_time, aes(Date, n_kept)) + geom_line() +
+  labs(title = "Number of predictors selected by lasso", x = "Forecast origin", y = "Predictors") + theme_minimal()
+```
+
+**2.4c.** The number of predictors generally decreases over time, ranging from `r min(u$kept_over_time$n_kept)` to `r max(u$kept_over_time$n_kept)`. This shows that lasso’s selection is not completely stable as the training sample expands, although the count alone does not identify which predictors change.
+
+### 2.5. Sparse versus dense: housing starts
+
+```{r}
+sparse_results <- readRDS("results/part2_sparse.rds")
+sparse_results |> knitr::kable(digits = 5)
+```
+
+Lasso and the AR(1) perform similarly for housing starts, while ridge does worse. Housing starts are a sparse forecasting problem because their current log level is a strong predictor of their future log level. Ridge shrinks this important coefficient but keeps less useful predictors. Lasso can drop weak predictors and the AR(1) uses only the own lag. Unemployment is a relatively denser problem, which helps explain why ridge does better relative to the AR(1).
+
+## Peak Electricity Demand
+
+### 3.1. The data
+
+```{r}
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3, Temp = max(Temperature), Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE), Lag1 = lag(Peak, 1), Lag7 = lag(Peak, 7), TempLag1 = lag(Temp, 1)) |>
+  filter(!is.na(Lag7)) |> as_tibble()
+ggplot(elec, aes(Temp, Peak)) + geom_point(alpha = .5) +
+  labs(title = "Peak electricity demand and maximum temperature", x = "Daily maximum temperature (C)", y = "Peak demand (GW)") + theme_minimal()
+```
+
+The relationship is U-shaped because electricity demand increases on cold days due to heating and on hot days due to air conditioning. It’s lower when temperatures are moderate.
+
+### 3.2. Boosting validation
+
+```{r}
+xgb_grid <- readRDS("results/part3_tuning.rds")
+best <- xgb_grid[1, ]
+xgb_grid |> knitr::kable(digits = 4)
+xgb_grid |> group_by(depth) |> summarise(Best_RMSE = min(val_rmse)) |> knitr::kable(digits = 4)
+```
+
+The code tests `r nrow(xgb_grid)` combinations of tuning parameters. The chosen depth is `r best$depth`, learning rate is `r best$eta`, and number of trees is `r best$rounds`. `r if (best$depth == 2) "The shallowest trees do best on the validation sample; deeper trees have higher minimum validation RMSE." else paste("Depth", best$depth, "does best on the validation sample; the best RMSE for each depth is shown above.")`
+
+### 3.3. The horse race
+
+```{r}
+elec_fc <- readRDS("results/elec_fc.rds")
+elec_accuracy <- function(fc) {
+  fc |> pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |> summarise(RMSE = sqrt(mean((Actual - Forecast)^2)), MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+acc <- elec_accuracy(elec_fc)
+acc |> mutate(Rank = row_number(), Model = model_name(Model)) |> select(Rank, everything()) |> knitr::kable(digits = 4)
+```
+
+**3.3a.** The five models rank from best to worst by RMSE as follows: `r paste(model_name(acc$Model), collapse = ", ")`. The results show why it matters to capture the nonlinear link between temperature and electricity demand.
+
+**Class comparison:** In class, quadratic regression performed best for total daily demand, followed by boosting. For peak demand, boosting performed best, followed by quadratic regression. The other three models ranked the same in both exercises. Both results show the importance of capturing the nonlinear relationship between temperature and electricity demand.
+
+```{r}
+training_peak <- max(elec$Peak[year(elec$Date) <= 2013])
+extreme <- elec_fc |> filter(Actual > training_peak)
+training_peak
+extreme |> select(Date, Actual, quadratic, forest, boosting) |> knitr::kable(digits = 4)
+```
+
+**3.3b.** The biggest peak in the training sample was `r fmt(training_peak,3)` GW. `r if (nrow(extreme)>0) paste0("On the ", nrow(extreme), " extreme days, the average actual-minus-forecast errors were ", fmt(mean(extreme$Actual-extreme$quadratic),3), " GW for quadratic regression, ", fmt(mean(extreme$Actual-extreme$forest),3), " GW for the forest, and ", fmt(mean(extreme$Actual-extreme$boosting),3), " GW for boosting.") else "No test days exceed the initial training peak."` Trees have a hard time extrapolating beyond their training data, while quadratic regression can predict higher values as temperatures rise. If peak demand is underestimated, grid operators might not have enough generating capacity, which could lead to blackouts.
+
+### 3.4. Yesterday's temperature
+
+```{r}
+elec_fc2 <- readRDS("results/elec_fc2.rds")
+acc2 <- elec_accuracy(elec_fc2)
+combined <- bind_rows(acc, acc2) |> arrange(RMSE)
+combined |> mutate(Model = model_name(Model)) |> knitr::kable(digits = 4)
+change <- tibble(Model = c("Quadratic regression", "Boosting"),
+  Original = acc$RMSE[match(c("quadratic", "boosting"), acc$Model)],
+  Updated = acc2$RMSE[match(c("quadratic_templag", "boosting_templag"), acc2$Model)]) |>
+  mutate(RMSE_reduction_pct = 100 * (Original - Updated) / Original)
+change |> knitr::kable(digits = 3)
+```
+
+Adding yesterday’s temperature reduces RMSE by `r fmt(change$RMSE_reduction_pct[1],2)`% for quadratic regression and `r fmt(change$RMSE_reduction_pct[2],2)`% for boosting (negative values indicate worse accuracy). The best overall model is `r model_name(combined$Model[1])`. This shows that adding useful predictors can be more important than using a more complicated model.
+
+## Forecasting Recessions
+
+### 4.1–4.2. Data and forecasting design
+
+```{r}
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE) |> arrange(date)
+rec_fc_3 <- readRDS("results/rec_fc_3.rds")
+rec_fc_12 <- readRDS("results/rec_fc_12.rds")
+tibble(Horizon = c(3, 12), Forecasts = c(nrow(rec_fc_3), nrow(rec_fc_12)),
+       First_target = c(min(rec_fc_3$target), min(rec_fc_12$target)),
+       Last_target = c(max(rec_fc_3$target), max(rec_fc_12$target))) |> knitr::kable()
+```
+
+The term spread is the ten-year Treasury yield minus the three-month Treasury bill rate. The unemployment predictor is the change in unemployment over three months. At each forecast origin, the training sample ends where the target is already known, preventing future outcomes from entering the training data.
+
+### 4.3. Brier scores and AUC
+
+```{r}
+score <- function(fc) {
+  fc |> pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |> summarise(Brier = mean((y - p)^2), AUC = as.numeric(auc(y, p, quiet = TRUE))) |>
+    arrange(Brier)
+}
+s3 <- score(rec_fc_3)
+s12 <- score(rec_fc_12)
+s3 |> mutate(Model = model_name(Model)) |> knitr::kable(digits = 4, caption = "Three-month forecasts")
+s12 |> mutate(Model = model_name(Model)) |> knitr::kable(digits = 4, caption = "Twelve-month forecasts")
+single <- c("logit_term", "logit_unemp")
+w3 <- s3 |> filter(Model %in% single) |> slice_min(Brier, n = 1, with_ties = FALSE)
+w12 <- s12 |> filter(Model %in% single) |> slice_min(Brier, n = 1, with_ties = FALSE)
+both_horizons <- single[vapply(single, function(m) s3$Brier[s3$Model == m] < s3$Brier[s3$Model == "bench"] && s12$Brier[s12$Model == m] < s12$Brier[s12$Model == "bench"], logical(1))]
+```
+
+**4.3a.** The change in unemployment does better at the three-month horizon, while the term spread does better at the twelve-month horizon, based on Brier scores for the single-predictor models. `r if (length(both_horizons)) paste(paste(model_name(both_horizons), collapse = " and "), "beats the benchmark Brier score at both horizons.") else "Neither single-predictor model beats the benchmark Brier score at both horizons."` Unemployment reflects current economic conditions, while the term spread looks further ahead and can signal a recession earlier.
+
+```{r}
+recession_count <- rec_raw |> filter(date <= as.Date("2024-12-01"), date >= as.Date("1954-01-01")) |>
+  summarise(Episodes = sum(USREC == 1 & lag(USREC, default = 0) == 0))
+recession_count |> knitr::kable()
+```
+
+**4.3b.** The random forest struggles to compete with the best logit models. Its Brier scores are `r fmt(s3$Brier[s3$Model == "forest"],4)` and `r fmt(s12$Brier[s12$Model == "forest"],4)` at the two horizons. There are only `r recession_count$Episodes` recession episodes in the 1954–2024 sample, counting any episode already underway at the start. With relatively few separate recessions, a flexible model can overfit past recessions, while simpler logit models may produce more reliable forecasts.
+
+### 4.4. A closer look at the short horizon
+
+```{r}
+rec_fc_3 |> ggplot(aes(target)) + geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of recession in three months: unemployment-change logit", x = "Month being forecast", y = "Probability") + theme_minimal()
+```
+
+**4.4a.** The forecast mostly rises once economic conditions are already getting worse rather than consistently warning before each recession. That makes it hard for policymakers to use it to prevent recessions, since they may not get enough warning.
+
+```{r}
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE, main = "ROC: three-month unemployment-change logit")
+calibration <- rec_fc_3 |> mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |> summarise(months = n(), avg_forecast = mean(logit_unemp), share_recession = mean(y)) |>
+  mutate(Assessment = if_else(avg_forecast > share_recession, "Too high", if_else(avg_forecast < share_recession, "Too low", "Equal")))
+calibration |> knitr::kable(digits = 4)
+```
+
+**4.4b.** The model overestimates recession probabilities in `r paste(as.character(calibration$bin[calibration$Assessment == "Too high"]), collapse = ", ")` and underestimates them in `r paste(as.character(calibration$bin[calibration$Assessment == "Too low"]), collapse = ", ")`. The largest difference is `r fmt(100*max(abs(calibration$avg_forecast-calibration$share_recession)),2)` percentage points, so the forecasts are not perfectly calibrated. A well-calibrated model should have forecast probabilities close to the actual recession frequencies.
+
+```{r}
+threshold <- rec_fc_3 |> summarise(TPR = mean(logit_unemp[y == 1] > .25), FPR = mean(logit_unemp[y == 0] > .25))
+threshold |> knitr::kable(digits = 4)
+```
+
+**4.4c.** The true positive rate of `r fmt(100*threshold$TPR,2)`% is the share of recession months the manufacturer’s rule correctly identifies. The false positive rate of `r fmt(100*threshold$FPR,2)`% is the share of nonrecession months when production gets cut unnecessarily. The manufacturer should lower the threshold if missing a recession is costlier than a false alarm, because this detects more recessions at the cost of more false alarms.
+
+## Reflection
+
+This problem set shows that machine learning doesn’t always beat simpler forecasting models. Lasso did best for unemployment and housing starts. The electricity demand results showed how important it is to pick useful predictors, with `r model_name(combined$Model[1])` performing best overall. Simpler logit models forecast recessions better than the random forest by Brier score. Machine learning is most useful when there are lots of relevant predictors, complex relationships, and enough data to estimate them well.
